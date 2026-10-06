@@ -1,0 +1,127 @@
+# RefCOCO 逐样本文本条件训练(冒烟版):验证 box-文本对监督链路。
+# 每条样本 = 一图 + 一英文指称句 + 该句唯一 GT 框;句嵌入离线预编码,
+# meta["text_emb"] [B,512] 在 forward_train 注入双头作 [B,1,512] 词表。
+# 数据:python tools/prepare_refcoco.py 产出 workspace/refcoco/。
+# 正式训练:把 ann_path 换成 ref_train.json(131k 句)、total_epochs 拉大。
+save_dir: workspace/smoke_refcoco
+model:
+  weight_averager:
+    name: ExpMovingAverager
+    decay: 0.9998
+  arch:
+    name: NanoDetText
+    detach_epoch: 10
+    # 逐样本模式下全局词表仅为占位(K 必须为 1,与运行时一致);
+    # 推理时 set_vocabulary/set_text_embeddings 换任意词表不受影响
+    class_names: ['目标']
+    templates: ['{}']
+    text_encoder:
+      ckpt_path: weights/chinese_clip_vitb16_full.bin
+    backbone:
+      name: mobilenext
+      out_stages: [5,8,12]
+      pretrained: True
+      activation: ReLU6
+    fpn:
+      name: GhostPAN
+      in_channels: [192,288,384]
+      out_channels: 96
+      kernel_size: 5
+      num_extra_level: 1
+      use_depthwise: True
+      activation: HardSwish
+      ghost_block_type: plus
+    head:
+      name: NanoDetTextHead
+      conv_type: DWConv
+      num_classes: 1
+      input_channel: 96
+      feat_channels: 96
+      stacked_convs: 2
+      kernel_size: 5
+      strides: [8, 16, 32, 64]
+      activation: HardSwish
+      reg_max: 7
+      embed_dim: 512
+      norm_cfg:
+        type: BN
+      loss:
+        loss_qfl:
+          name: QualityFocalLoss
+          use_sigmoid: True
+          beta: 2.0
+          loss_weight: 1.0
+        loss_dfl:
+          name: DistributionFocalLoss
+          loss_weight: 0.25
+        loss_bbox:
+          name: GIoULoss
+          loss_weight: 2.0
+    aux_head:
+      name: SimpleConvTextHead
+      num_classes: 1
+      input_channel: 192
+      feat_channels: 192
+      stacked_convs: 4
+      strides: [8, 16, 32, 64]
+      activation: HardSwish
+      reg_max: 7
+      embed_dim: 512
+data:
+  train:
+    name: RefCocoDataset             # 逐样本文本条件(meta.text_emb)
+    img_path: /root/autodl-tmp/COCO2017/train2017   # RefCOCO 图与 2017 同批
+    ann_path: workspace/refcoco/ref_train_smoke.json
+    sent_emb_path: workspace/refcoco/sent_emb.npy
+    sent_ids_path: workspace/refcoco/sent_ids.npy
+    input_size: [416,416]
+    keep_ratio: False
+    pipeline:
+      perspective: 0.0
+      scale: [0.6, 1.4]
+      stretch: [[0.8, 1.2], [0.8, 1.2]]
+      rotation: 0
+      shear: 0
+      translate: 0.2
+      flip: 0.5
+      brightness: 0.2
+      contrast: [0.6, 1.4]
+      saturation: [0.5, 1.2]
+      normalize: [[103.53, 116.28, 123.675], [57.375, 57.12, 58.395]]
+  val:
+    name: RefCocoDataset
+    img_path: /root/autodl-tmp/COCO2017/train2017
+    ann_path: workspace/refcoco/ref_val.json
+    sent_emb_path: workspace/refcoco/sent_emb.npy
+    sent_ids_path: workspace/refcoco/sent_ids.npy
+    input_size: [416,416]
+    keep_ratio: False
+    pipeline:
+      normalize: [[103.53, 116.28, 123.675], [57.375, 57.12, 58.395]]
+device:
+  gpu_ids: [0]
+  workers_per_gpu: 8
+  batchsize_per_gpu: 24
+schedule:
+  optimizer:
+    name: AdamW
+    lr: 0.001
+    weight_decay: 0.05
+  warmup:
+    name: linear
+    steps: 200
+    ratio: 0.0001
+  total_epochs: 2        # 4800 样本 / batch24 = 200 iter/epoch -> 400 iter
+  lr_schedule:
+    name: CosineAnnealingLR
+    T_max: 2
+    eta_min: 0.00005
+  val_intervals: 100     # 冒烟不跑中途 eval
+grad_clip: 35
+evaluator:
+  name: CocoDetectionEvaluator
+  save_key: mAP
+log:
+  interval: 50
+class_names: ['目标']
+precision: 32

@@ -1,0 +1,149 @@
+# 无标签自训练"冒烟"配置:仅验证伪标注 -> 软标签训练链路能跑通、loss 下降。
+# 与 enhanced_nanodet_cnclip_autolabel_416_s.yml 的差别:
+#   - 训练集只用 400 张伪标注图(workspace/auto_annotated/pseudo_train_smoke.json)
+#   - total_epochs 24(batch 24 x 400 图 ≈ 16.7 iter/epoch,共约 400 iter)
+#   - val_intervals 拉高(不在中途跑 COCOeval)、warmup 缩短、log 更密
+#   - 正式训练请用 enhanced_nanodet_cnclip_autolabel_416_s.yml
+save_dir: workspace/smoke_autolabel
+model:
+  weight_averager:
+    name: ExpMovingAverager
+    decay: 0.9998
+  arch:
+    name: NanoDetText
+    detach_epoch: 10
+    class_names: &vocab ['人', '自行车', '汽车', '摩托车', '飞机', '公交车',
+                  '火车', '卡车', '船', '红绿灯', '消防栓',
+                  '停车标志', '停车计费器', '长椅', '鸟', '猫', '狗',
+                  '马', '羊', '牛', '大象', '熊', '斑马', '长颈鹿',
+                  '背包', '雨伞', '手提包', '领带', '行李箱', '飞盘',
+                  '滑雪板', '单板滑雪板', '运动球', '风筝', '棒球棒',
+                  '棒球手套', '滑板', '冲浪板', '网球拍',
+                  '瓶子', '酒杯', '杯子', '叉子', '刀', '勺子', '碗',
+                  '香蕉', '苹果', '三明治', '橙子', '西兰花', '胡萝卜',
+                  '热狗', '披萨', '甜甜圈', '蛋糕', '椅子', '沙发',
+                  '盆栽', '床', '餐桌', '马桶', '电视', '笔记本电脑',
+                  '鼠标', '遥控器', '键盘', '手机', '微波炉',
+                  '烤箱', '烤面包机', '水槽', '冰箱', '书', '时钟',
+                  '花瓶', '剪刀', '泰迪熊', '吹风机', '牙刷']
+    templates: ['一张{}的照片']
+    text_encoder:
+      ckpt_path: weights/chinese_clip_vitb16_full.bin
+    backbone:
+      name: mobilenext
+      out_stages: [5,8,12]
+      pretrained: True
+      activation: ReLU6
+    fpn:
+      name: GhostPAN
+      in_channels: [192,288,384]
+      out_channels: 96
+      kernel_size: 5
+      num_extra_level: 1
+      use_depthwise: True
+      activation: HardSwish
+      ghost_block_type: plus
+    head:
+      name: NanoDetTextHead
+      conv_type: DWConv
+      num_classes: 80
+      input_channel: 96
+      feat_channels: 96
+      stacked_convs: 2
+      kernel_size: 5
+      strides: [8, 16, 32, 64]
+      activation: HardSwish
+      reg_max: 7
+      embed_dim: 512
+      norm_cfg:
+        type: BN
+      loss:
+        loss_qfl:
+          name: QualityFocalLoss
+          use_sigmoid: True
+          beta: 2.0
+          loss_weight: 1.0
+        loss_dfl:
+          name: DistributionFocalLoss
+          loss_weight: 0.25
+        loss_bbox:
+          name: GIoULoss
+          loss_weight: 2.0
+    aux_head:
+      name: SimpleConvTextHead
+      num_classes: 80
+      input_channel: 192
+      feat_channels: 192
+      stacked_convs: 4
+      strides: [8, 16, 32, 64]
+      activation: HardSwish
+      reg_max: 7
+      embed_dim: 512
+data:
+  train:
+    name: PseudoCocoDataset          # 读 ann.score 作软标签
+    img_path: /root/autodl-tmp/COCO2017/train2017
+    ann_path: workspace/auto_annotated/pseudo_train_smoke.json
+    input_size: [416,416]
+    keep_ratio: False
+    pipeline:
+      perspective: 0.0
+      scale: [0.6, 1.4]
+      stretch: [[0.8, 1.2], [0.8, 1.2]]
+      rotation: 0
+      shear: 0
+      translate: 0.2
+      flip: 0.5
+      brightness: 0.2
+      contrast: [0.6, 1.4]
+      saturation: [0.5, 1.2]
+      normalize: [[103.53, 116.28, 123.675], [57.375, 57.12, 58.395]]
+  val:
+    name: PseudoCocoDataset
+    img_path: /root/autodl-tmp/COCO2017/val2017
+    ann_path: workspace/auto_annotated/pseudo_val.json
+    input_size: [416,416]
+    keep_ratio: False
+    pipeline:
+      normalize: [[103.53, 116.28, 123.675], [57.375, 57.12, 58.395]]
+device:
+  gpu_ids: [0]
+  workers_per_gpu: 8
+  batchsize_per_gpu: 24
+schedule:
+  optimizer:
+    name: AdamW
+    lr: 0.001
+    weight_decay: 0.05
+  warmup:
+    name: linear
+    steps: 200
+    ratio: 0.0001
+  total_epochs: 24
+  lr_schedule:
+    name: CosineAnnealingLR
+    T_max: 24
+    eta_min: 0.00005
+  val_intervals: 100
+grad_clip: 35
+evaluator:
+  name: CocoDetectionEvaluator
+  save_key: mAP
+log:
+  interval: 50
+
+class_names: &eval_names ['person', 'bicycle', 'car', 'motorcycle', 'airplane', 'bus',
+              'train', 'truck', 'boat', 'traffic_light', 'fire_hydrant',
+              'stop_sign', 'parking_meter', 'bench', 'bird', 'cat', 'dog',
+              'horse', 'sheep', 'cow', 'elephant', 'bear', 'zebra', 'giraffe',
+              'backpack', 'umbrella', 'handbag', 'tie', 'suitcase', 'frisbee',
+              'skis', 'snowboard', 'sports_ball', 'kite', 'baseball_bat',
+              'baseball_glove', 'skateboard', 'surfboard', 'tennis_racket',
+              'bottle', 'wine_glass', 'cup', 'fork', 'knife', 'spoon', 'bowl',
+              'banana', 'apple', 'sandwich', 'orange', 'broccoli', 'carrot',
+              'hot_dog', 'pizza', 'donut', 'cake', 'chair', 'couch',
+              'potted_plant', 'bed', 'dining_table', 'toilet', 'tv', 'laptop',
+              'mouse', 'remote', 'keyboard', 'cell_phone', 'microwave',
+              'oven', 'toaster', 'sink', 'refrigerator', 'book', 'clock',
+              'vase', 'scissors', 'teddy_bear', 'hair_drier', 'toothbrush']
+precision: 32

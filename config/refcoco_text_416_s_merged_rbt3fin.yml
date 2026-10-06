@@ -1,0 +1,127 @@
+# merged(321k 句)RBT3 小塔对照训的 ep12fin 收官(1ep 退火尾部,忠实还原 zh 协议)。
+# 与 config/refcoco_text_416_s_merged_ep12fin.yml(zh)逐项一致,唯三差异:
+# text_encoder = chinese_clip_rbt3(RBT3,3 层 ~38.7M,1024 维 RN50 对齐空间);
+# head/aux_head embed_dim 1024;data 指向 workspace/refcoco_merged_rbt3/;
+# load_model 从 RBT3 12ep 终态续跑(lr 2e-5,T_max 1,与 zh ep12fin 相同 lr 形状)。
+save_dir: workspace/refcoco_text_416_s_merged_rbt3fin
+model:
+  arch:
+    name: NanoDetText
+    detach_epoch: 1
+    distractor_vocab: True   # 每图词表=[自己的句]+同batch其余句,K=24 图内对比
+    class_names: ['目标']
+    templates: ['{}']
+    text_encoder:
+      name: chinese_clip_rbt3
+      ckpt_path: weights/chinese_clip_rbt3_text.bin
+    backbone:
+      name: mobilenext
+      out_stages: [5,8,12]
+      pretrained: True
+      activation: ReLU6
+    fpn:
+      name: GhostPAN
+      in_channels: [192,288,384]
+      out_channels: 96
+      kernel_size: 5
+      num_extra_level: 1
+      use_depthwise: True
+      activation: HardSwish
+      ghost_block_type: plus
+    head:
+      name: NanoDetTextHead
+      conv_type: DWConv
+      num_classes: 1
+      input_channel: 96
+      feat_channels: 96
+      stacked_convs: 2
+      kernel_size: 5
+      strides: [8, 16, 32, 64]
+      activation: HardSwish
+      reg_max: 7
+      embed_dim: 1024
+      loss_align_weight: 0.0
+      norm_cfg:
+        type: BN
+      loss:
+        loss_qfl:
+          name: QualityFocalLoss
+          use_sigmoid: True
+          beta: 2.0
+          loss_weight: 1.0
+        loss_dfl:
+          name: DistributionFocalLoss
+          loss_weight: 0.25
+        loss_bbox:
+          name: GIoULoss
+          loss_weight: 2.0
+    aux_head:
+      name: SimpleConvTextHead
+      num_classes: 1
+      input_channel: 192
+      feat_channels: 192
+      stacked_convs: 4
+      strides: [8, 16, 32, 64]
+      activation: HardSwish
+      reg_max: 7
+      embed_dim: 1024
+data:
+  train:
+    name: RefCocoDataset
+    img_path: /root/autodl-tmp/COCO2017/train2017
+    ann_path: workspace/refcoco_merged_rbt3/ref_train.json
+    sent_emb_path: workspace/refcoco_merged_rbt3/sent_emb.npy
+    sent_ids_path: workspace/refcoco_merged_rbt3/sent_ids.npy
+    input_size: [416,416]
+    keep_ratio: False
+    pipeline:
+      perspective: 0.0
+      scale: [0.6, 1.4]
+      stretch: [[0.8, 1.2], [0.8, 1.2]]
+      rotation: 0
+      shear: 0
+      translate: 0.2
+      flip: 0.5
+      brightness: 0.2
+      contrast: [0.6, 1.4]
+      saturation: [0.5, 1.2]
+      normalize: [[103.53, 116.28, 123.675], [57.375, 57.12, 58.395]]
+  val:
+    name: RefCocoDataset
+    img_path: /root/autodl-tmp/COCO2017/train2017
+    ann_path: workspace/refcoco_merged_rbt3/ref_val.json
+    sent_emb_path: workspace/refcoco_merged_rbt3/sent_emb.npy
+    sent_ids_path: workspace/refcoco_merged_rbt3/sent_ids.npy
+    input_size: [416,416]
+    keep_ratio: False
+    pipeline:
+      normalize: [[103.53, 116.28, 123.675], [57.375, 57.12, 58.395]]
+device:
+  gpu_ids: [0]
+  workers_per_gpu: 8
+  batchsize_per_gpu: 24
+schedule:
+  # 从 RBT3 12ep 终态续完 fin(zh 同款:ep11 终态 + 1ep lr 2e-5)
+  load_model: workspace/refcoco_text_416_s_merged_rbt3/model_last.ckpt
+  optimizer:
+    name: AdamW
+    lr: 0.00002   # 退火尾部 lr,与 zh ep12fin 一致
+    weight_decay: 0.05
+  warmup:
+    name: linear
+    steps: 500
+    ratio: 0.0001
+  total_epochs: 1
+  lr_schedule:
+    name: CosineAnnealingLR
+    T_max: 1
+    eta_min: 0.0
+  val_intervals: 1000      # 不跑中途 COCOeval;终评用 tools/test_refcoco.py
+grad_clip: 35
+evaluator:
+  name: CocoDetectionEvaluator
+  save_key: mAP
+log:
+  interval: 200
+class_names: ['目标']
+precision: 32

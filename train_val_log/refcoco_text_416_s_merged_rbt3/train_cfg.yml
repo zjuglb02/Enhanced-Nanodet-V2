@@ -1,0 +1,166 @@
+class_names:
+- "\u76EE\u6807"
+data:
+  train:
+    ann_path: workspace/refcoco_merged_rbt3/ref_train.json
+    img_path: /root/autodl-tmp/COCO2017/train2017
+    input_size:
+    - 416
+    - 416
+    keep_ratio: false
+    name: RefCocoDataset
+    pipeline:
+      brightness: 0.2
+      contrast:
+      - 0.6
+      - 1.4
+      flip: 0.5
+      normalize:
+      - - 103.53
+        - 116.28
+        - 123.675
+      - - 57.375
+        - 57.12
+        - 58.395
+      perspective: 0.0
+      rotation: 0
+      saturation:
+      - 0.5
+      - 1.2
+      scale:
+      - 0.6
+      - 1.4
+      shear: 0
+      stretch:
+      - - 0.8
+        - 1.2
+      - - 0.8
+        - 1.2
+      translate: 0.2
+    sent_emb_path: workspace/refcoco_merged_rbt3/sent_emb.npy
+    sent_ids_path: workspace/refcoco_merged_rbt3/sent_ids.npy
+  val:
+    ann_path: workspace/refcoco_merged_rbt3/ref_val.json
+    img_path: /root/autodl-tmp/COCO2017/train2017
+    input_size:
+    - 416
+    - 416
+    keep_ratio: false
+    name: RefCocoDataset
+    pipeline:
+      normalize:
+      - - 103.53
+        - 116.28
+        - 123.675
+      - - 57.375
+        - 57.12
+        - 58.395
+    sent_emb_path: workspace/refcoco_merged_rbt3/sent_emb.npy
+    sent_ids_path: workspace/refcoco_merged_rbt3/sent_ids.npy
+device:
+  batchsize_per_gpu: 24
+  gpu_ids:
+  - 0
+  workers_per_gpu: 8
+evaluator:
+  name: CocoDetectionEvaluator
+  save_key: mAP
+grad_clip: 35
+log:
+  interval: 200
+model:
+  arch:
+    aux_head:
+      activation: HardSwish
+      embed_dim: 1024
+      feat_channels: 192
+      input_channel: 192
+      name: SimpleConvTextHead
+      num_classes: 1
+      reg_max: 7
+      stacked_convs: 4
+      strides:
+      - 8
+      - 16
+      - 32
+      - 64
+    backbone:
+      activation: ReLU6
+      name: mobilenext
+      out_stages:
+      - 5
+      - 8
+      - 12
+      pretrained: true
+    class_names:
+    - "\u76EE\u6807"
+    detach_epoch: 1
+    distractor_vocab: true
+    fpn:
+      activation: HardSwish
+      ghost_block_type: plus
+      in_channels:
+      - 192
+      - 288
+      - 384
+      kernel_size: 5
+      name: GhostPAN
+      num_extra_level: 1
+      out_channels: 96
+      use_depthwise: true
+    head:
+      activation: HardSwish
+      conv_type: DWConv
+      embed_dim: 1024
+      feat_channels: 96
+      input_channel: 96
+      kernel_size: 5
+      loss:
+        loss_bbox:
+          loss_weight: 2.0
+          name: GIoULoss
+        loss_dfl:
+          loss_weight: 0.25
+          name: DistributionFocalLoss
+        loss_qfl:
+          beta: 2.0
+          loss_weight: 1.0
+          name: QualityFocalLoss
+          use_sigmoid: true
+      loss_align_weight: 0.0
+      name: NanoDetTextHead
+      norm_cfg:
+        type: BN
+      num_classes: 1
+      reg_max: 7
+      stacked_convs: 2
+      strides:
+      - 8
+      - 16
+      - 32
+      - 64
+    name: NanoDetText
+    templates:
+    - '{}'
+    text_encoder:
+      ckpt_path: weights/chinese_clip_rbt3_text.bin
+      name: chinese_clip_rbt3
+precision: 32
+save_dir: workspace/refcoco_text_416_s_merged_rbt3
+schedule:
+  load_model: weights/enhanced_nanodet_416_mobilenext_s.pth
+  lr_schedule:
+    T_max: 12
+    eta_min: 5.0e-05
+    name: CosineAnnealingLR
+  optimizer:
+    lr: 0.001
+    name: AdamW
+    weight_decay: 0.05
+  total_epochs: 12
+  val_intervals: 1000
+  warmup:
+    name: linear
+    ratio: 0.0001
+    steps: 500
+test: {}
