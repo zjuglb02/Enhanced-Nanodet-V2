@@ -1,0 +1,138 @@
+# RefCOCO merged(321,327 句)640_g + RBT3 文本塔微调实验(12ep 完整协议)。
+# 与 refcoco_text_416_s_merged_rbt3.yml(终点 57.76/55.91/56.03/40.47)的差异:
+#   1) 视觉塔升级:mobilenext_2_0(g)@ 640(数字照抄 enhanced_nanodet_640_mobilenext_g.yml,
+#      干净热启动 weights/enhanced_nanodet_640_mobilenext_g.pth);
+#   2) 文本塔首次参与训练:chinese_clip_rbt3 的末两层 transformer + text_projection
+#      微调(cn_clip 无独立 pooling 模块,pooling 微调即 text_projection),
+#      其余 bert.embeddings / layer.0 冻结;lr_mult 0.1 → 文本塔 1e-4;
+#   3) 数据集 RefCocoDatasetFT:meta 供预分词 token ids(tokens.npy),
+#      NanoDetTextFT 在线编码,文本塔子模块随 ckpt 保存。
+# 对照解读注意:vs 416_s rbt3 基线是双变量(视觉 416→640g、文本冻结→微调);
+# batch 8×2卡=16,K=16(416_s 为 b24/K24),时间预算 ~47h/12ep(2×32G fp32)。
+save_dir: /root/autodl-tmp/refcoco_text_640_g_rbt3ft
+model:
+  arch:
+    name: NanoDetTextFT
+    detach_epoch: 1
+    distractor_vocab: True   # 每图词表=[自己的句]+同batch其余句,K=16 图内对比
+    class_names: null        # FT 版无离线全局词表(评测走 set_text_embeddings)
+    text_encoder:
+      name: chinese_clip_rbt3_ft
+      ckpt_path: weights/chinese_clip_rbt3_text.bin
+      grad_checkpointing: False
+    backbone:
+      name: mobilenext_2_0
+      out_stages: [5,12,16]   # 输出通道 [384,768,1152]
+      pretrained: True
+      activation: ReLU6
+      use_spp: True
+    fpn:
+      name: GhostPAN
+      in_channels: [384,768,1152]
+      out_channels: 256
+      kernel_size: 5
+      num_extra_level: 1
+      use_depthwise: True
+      activation: Hardswish
+      ghost_block_type: plus
+      num_blocks: 2
+    head:
+      name: NanoDetTextHead
+      conv_type: DWConv
+      num_classes: 1
+      input_channel: 256
+      feat_channels: 448
+      stacked_convs: 2
+      kernel_size: 5
+      strides: [8, 16, 32, 64]
+      activation: Hardswish
+      reg_max: 7
+      embed_dim: 1024
+      loss_align_weight: 0.0
+      norm_cfg:
+        type: BN
+      loss:
+        loss_qfl:
+          name: QualityFocalLoss
+          use_sigmoid: True
+          beta: 2.0
+          loss_weight: 1.0
+        loss_dfl:
+          name: DistributionFocalLoss
+          loss_weight: 0.25
+        loss_bbox:
+          name: GIoULoss
+          loss_weight: 2.0
+    aux_head:
+      name: SimpleConvTextHead
+      num_classes: 1
+      input_channel: 512
+      feat_channels: 512
+      stacked_convs: 4
+      strides: [8, 16, 32, 64]
+      activation: Hardswish
+      reg_max: 7
+      embed_dim: 1024
+data:
+  train:
+    name: RefCocoDatasetFT            # meta.text_ids(在线微调)
+    img_path: /root/autodl-tmp/COCO2017/train2017
+    ann_path: workspace/refcoco_merged_rbt3/ref_train.json
+    sent_ids_path: workspace/refcoco_merged_rbt3/sent_ids.npy
+    tokens_path: workspace/refcoco_merged_rbt3/tokens.npy
+    input_size: [640,640]
+    keep_ratio: False
+    pipeline:
+      perspective: 0.0
+      scale: [0.6, 1.4]
+      stretch: [[0.8, 1.2], [0.8, 1.2]]
+      rotation: 0
+      shear: 0
+      translate: 0.2
+      flip: 0.5
+      brightness: 0.2
+      contrast: [0.6, 1.4]
+      saturation: [0.5, 1.2]
+      normalize: [[103.53, 116.28, 123.675], [57.375, 57.12, 58.395]]
+  val:
+    name: RefCocoDatasetFT
+    img_path: /root/autodl-tmp/COCO2017/train2017
+    ann_path: workspace/refcoco_merged_rbt3/ref_val.json
+    sent_ids_path: workspace/refcoco_merged_rbt3/sent_ids.npy
+    tokens_path: workspace/refcoco_merged_rbt3/tokens.npy
+    input_size: [640,640]
+    keep_ratio: False
+    pipeline:
+      normalize: [[103.53, 116.28, 123.675], [57.375, 57.12, 58.395]]
+device:
+  gpu_ids: [0,1]
+  workers_per_gpu: 8
+  batchsize_per_gpu: 8
+schedule:
+  # 干净热启动:监督 640_g COCO 权重(裸键;head 分类层 shape 不符自动跳过,
+  # text_encoder.* 缺失保留官方 cn_clip 初始化)
+  load_model: weights/enhanced_nanodet_640_mobilenext_g.pth
+  optimizer:
+    name: AdamW
+    lr: 0.001
+    weight_decay: 0.05
+    param_level_cfg:
+      text_encoder: {lr_mult: 0.1}   # 文本塔末两层+text_projection = 1e-4
+  warmup:
+    name: linear
+    steps: 500
+    ratio: 0.0001
+  total_epochs: 12
+  lr_schedule:
+    name: CosineAnnealingLR
+    T_max: 12
+    eta_min: 0.00005
+  val_intervals: 1000      # 不跑中途 COCOeval;用 tools/test_refcoco.py 离线评
+grad_clip: 35
+evaluator:
+  name: CocoDetectionEvaluator
+  save_key: mAP
+log:
+  interval: 200
+class_names: ['目标']
+precision: 32

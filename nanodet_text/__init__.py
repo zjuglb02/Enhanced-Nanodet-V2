@@ -28,6 +28,12 @@ def _install_patch():
             from .arch import NanoDetText
 
             return NanoDetText(**arch_cfg)
+        if model_cfg.get("arch", {}).get("name") == "NanoDetTextFT":
+            arch_cfg = copy.deepcopy(model_cfg.arch)
+            arch_cfg.pop("name")
+            from .arch_ft import NanoDetTextFT
+
+            return NanoDetTextFT(**arch_cfg)
         return _orig_build_model(model_cfg)
 
     _arch.build_model = build_model
@@ -56,6 +62,12 @@ def _install_dataset_patch():
             from .dataset import RefCocoDataset
 
             return RefCocoDataset(mode=mode, **dataset_cfg)
+        if cfg.get("name") == "RefCocoDatasetFT":
+            dataset_cfg = copy.deepcopy(cfg)
+            dataset_cfg.pop("name")
+            from .dataset_ft import RefCocoDatasetFT
+
+            return RefCocoDatasetFT(mode=mode, **dataset_cfg)
         return _orig_build_dataset(cfg, mode)
 
     _ds.build_dataset = build_dataset
@@ -75,11 +87,15 @@ def __getattr__(name):
             __name__,
         )
         return getattr(module, name)
-    if name in ("NanoDetText", "NanoDetTextHead", "SimpleConvTextHead"):
+    if name in ("NanoDetText", "NanoDetTextHead", "SimpleConvTextHead", "NanoDetTextFT"):
         import importlib
 
-        module = importlib.import_module(".arch" if name == "NanoDetText" else ".head", __name__)
-        return getattr(module, name)
+        module_name = {".arch": ("NanoDetText",), ".head": ("NanoDetTextHead", "SimpleConvTextHead"),
+                       ".arch_ft": ("NanoDetTextFT",)}
+        for mod, names in module_name.items():
+            if name in names:
+                module = importlib.import_module(mod, __name__)
+                return getattr(module, name)
     if name == "PseudoCocoDataset":
         from .dataset import PseudoCocoDataset
 
@@ -88,6 +104,10 @@ def __getattr__(name):
         from .dataset import RefCocoDataset
 
         return RefCocoDataset
+    if name == "RefCocoDatasetFT":
+        from .dataset_ft import RefCocoDatasetFT
+
+        return RefCocoDatasetFT
     raise AttributeError(name)
 
 
@@ -97,8 +117,10 @@ __all__ = [
     "ChineseCLIPTextEncoder",
     "ChineseCLIPVisualEncoder",
     "NanoDetText",
+    "NanoDetTextFT",
     "NanoDetTextHead",
     "PseudoCocoDataset",
     "RefCocoDataset",
+    "RefCocoDatasetFT",
     "SimpleConvTextHead",
 ]

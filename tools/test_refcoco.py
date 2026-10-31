@@ -86,21 +86,29 @@ def main():
     load_config(cfg, args.config)
 
     model_cfg = copy.deepcopy(cfg.model)
+    is_ft = model_cfg.arch.get("name") == "NanoDetTextFT"
     model_cfg.arch.pop("class_names", None)
-    model_cfg.arch.pop("text_encoder", None)
+    if not is_ft:
+        model_cfg.arch.pop("text_encoder", None)
     model_cfg.arch.pop("templates", None)
     model = build_model(model_cfg)
     mode = load_checkpoint_weights(model, args.model, args.weights)
     print("[rec] 权重模式: {} ({})".format(args.weights, mode), flush=True)
     model = model.to(args.device).eval()
 
-    encoder_cfg = dict(cfg.model.arch.get("text_encoder", {}))
-    encoder_cfg.setdefault(
-        "ckpt_path", os.path.join(REPO_ROOT, "weights", "chinese_clip_vitb16_full.bin"))
-    encoder_cfg["device"] = args.device
-    encoder = build_text_encoder(encoder_cfg)
-    print("[rec] text encoder: {} ({})".format(
-        type(encoder).__name__, encoder_cfg.get("name", "chinese_clip")), flush=True)
+    if is_ft:
+        # FT 版:文本塔是模型子模块,微调后权重随 ckpt 恢复,直接用之
+        encoder = model.text_encoder.to(args.device)
+        print("[rec] text encoder: {} (FT,权重随 ckpt)".format(
+            type(encoder).__name__), flush=True)
+    else:
+        encoder_cfg = dict(cfg.model.arch.get("text_encoder", {}))
+        encoder_cfg.setdefault(
+            "ckpt_path", os.path.join(REPO_ROOT, "weights", "chinese_clip_vitb16_full.bin"))
+        encoder_cfg["device"] = args.device
+        encoder = build_text_encoder(encoder_cfg)
+        print("[rec] text encoder: {} ({})".format(
+            type(encoder).__name__, encoder_cfg.get("name", "chinese_clip")), flush=True)
 
     with open(args.ref_json) as f:
         data = json.load(f)
