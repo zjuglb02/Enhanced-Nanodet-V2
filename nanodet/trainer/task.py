@@ -14,6 +14,7 @@
 
 import copy
 import json
+import math
 import os
 import warnings
 from typing import Any, Dict, List
@@ -261,6 +262,7 @@ class TrainingTask(LightningModule):
 
         schedule_cfg = copy.deepcopy(self.cfg.schedule.lr_schedule)
         name = schedule_cfg.pop("name")
+        schedule_cfg.pop("explicit_epoch_lr", None)  # 训练器开关,非调度器参数
         build_scheduler = getattr(torch.optim.lr_scheduler, name)
         scheduler = {
             "scheduler": build_scheduler(optimizer=optimizer, **schedule_cfg),
@@ -308,6 +310,11 @@ class TrainingTask(LightningModule):
                 raise Exception("Unsupported warm up type!")
             for pg in optimizer.param_groups:
                 pg["lr"] = pg["initial_lr"] * k
+        else:
+            # §24 双执行点之二:每 iter 强制显式 lr(warmup 后)。
+            # 依据:warmup 分支在各 run 的 ep1 日志中始终生效,证明 optimizer_step
+            # 每 iter 必经;而 on_train_epoch_start 曾被类内后置同名方法覆盖成死代码。
+            self._explicit_epoch_lr(optimizer)
 
         # update params
         optimizer.step(closure=optimizer_closure)
@@ -353,6 +360,48 @@ class TrainingTask(LightningModule):
 
     def on_train_epoch_start(self):
         self.model.set_epoch(self.current_epoch)
+        # §24 显式 epoch lr(warmup 段除外);真正执行点在 optimizer_step,此处仅日志
+        ret = self._explicit_epoch_lr()
+        if ret is not None and self.trainer.is_global_zero:
+            opt = self.trainer.optimizers[0]
+            self.logger.info(
+                "ExplicitEpochLR|Epoch{}|n={}|lr={:.6e}".format(
+                    self.current_epoch + 1, int(ret[0]),
+                    opt.param_groups[0]["lr"]))
+
+    def _explicit_epoch_lr(self, optimizer=None):
+        """explicit_epoch_lr 开关:按 current_epoch 显式解析设定各组 lr(§24)。
+
+        纯函数实现——不经手调度器对象(PL 1.8 无 trainer.lr_schedulers 属性,
+        2026-11-08 实测 AttributeError):T_max/eta_min 取自配置,各组 base 取
+        param_groups 自带 initial_lr(CosineAnnealingLR 构造时 setdefault,续训
+        恢复的 optimizer state 亦携带)。状态无关,续训锚点漂移免疫:
+        1) training_epoch_end 的 save_checkpoint 在调度器 epoch-end step 之前,
+           resume 恢复后 PL 多补一步 -> 锚点 +1(gft run ep5 实测 6.48e-4=f(5),
+           干净应为 f(4)=7.63e-4);run1 终 ckpt 实测 last_epoch=14(权重 ep12 末,
+           理论 11,三次续训步进失同步)。
+        2) 步进越过 T_max 后余弦进入上升支反弹(416_s 曾现 6.6e-5 -> 1.1e-4)。
+        公式与 CosineAnnealingLR 逐位一致;n 钳 T_max 防反弹;ep1 与 warmup 段
+        让位 warmup。双执行点:on_train_epoch_start(日志)+ optimizer_step
+        (warmup else 支,每 iter 必经,防 epoch 钩子被跳过/同类方法覆盖)。
+        """
+        sch_cfg = self.cfg.schedule.lr_schedule
+        if not sch_cfg.get("explicit_epoch_lr", False):
+            return None
+        if self.current_epoch == 0:
+            return None
+        if self.trainer.global_step <= self.cfg.schedule.warmup.steps:
+            return None
+        t_max = float(sch_cfg.T_max)
+        eta_min = float(sch_cfg.eta_min)
+        n = min(self.current_epoch, t_max)
+        factor = (1 + math.cos(math.pi * n / t_max)) / 2
+        if optimizer is None:
+            optimizer = self.trainer.optimizers[0]
+        for pg in optimizer.param_groups:
+            base_lr = pg.get("initial_lr", pg["lr"])
+            pg["lr"] = eta_min + (base_lr - eta_min) * factor
+        return n, factor
 
     def on_train_batch_end(self, outputs, batch, batch_idx) -> None:
         if self.weight_averager:

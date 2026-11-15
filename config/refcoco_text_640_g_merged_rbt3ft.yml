@@ -8,13 +8,13 @@
 #   3) 数据集 RefCocoDatasetFT:meta 供预分词 token ids(tokens.npy),
 #      NanoDetTextFT 在线编码,文本塔子模块随 ckpt 保存。
 # 对照解读注意:vs 416_s rbt3 基线是双变量(视觉 416→640g、文本冻结→微调);
-# batch 8×2卡=16,K=16(416_s 为 b24/K24),时间预算 ~47h/12ep(2×32G fp32)。
+# batch 8×3卡=24,K=24,与 416_s 基线 b24/K24 同参;时间预算 ~31h/12ep(3×32G fp32)。
 save_dir: /root/autodl-tmp/refcoco_text_640_g_rbt3ft
 model:
   arch:
     name: NanoDetTextFT
     detach_epoch: 1
-    distractor_vocab: True   # 每图词表=[自己的句]+同batch其余句,K=16 图内对比
+    distractor_vocab: True   # 每图词表=[自己的句]+同batch其余句,K=24 图内对比
     class_names: null        # FT 版无离线全局词表(评测走 set_text_embeddings)
     text_encoder:
       name: chinese_clip_rbt3_ft
@@ -105,7 +105,7 @@ data:
     pipeline:
       normalize: [[103.53, 116.28, 123.675], [57.375, 57.12, 58.395]]
 device:
-  gpu_ids: [0,1]
+  gpu_ids: [0,1,2]
   workers_per_gpu: 8
   batchsize_per_gpu: 8
 schedule:
@@ -127,6 +127,7 @@ schedule:
     name: CosineAnnealingLR
     T_max: 12
     eta_min: 0.00005
+    explicit_epoch_lr: true   # 每 epoch 显式解析设定 lr,续训免疫 PL 恢复锚点漂移(§24)
   val_intervals: 1000      # 不跑中途 COCOeval;用 tools/test_refcoco.py 离线评
 grad_clip: 35
 evaluator:

@@ -7,9 +7,20 @@
         --ref-json workspace/refcoco/ref_val.json \
         --texts workspace/refcoco/texts.json \
         --max-refs 1000
+
+E 线二段重排(正式口径,--rerank 指定 verifier ckpt;默认关,存量行为不变):
+
+    python tools/test_refcoco.py \
+        --config config/refcoco_text_640_g_merged_rbt3ft.yml \
+        --model /root/autodl-tmp/refcoco_text_640_g_rbt3ft/model_soup_ep10_12.ckpt \
+        --ref-json workspace/refcoco_merged_rbt3/ref_val.json \
+        --texts workspace/refcoco_merged_rbt3/texts.json \
+        --rerank /root/autodl-tmp/rerank_repro/e2/verifier.pt \
+        --dump workspace/rerank_repro_official.jsonl
 """
 
 import argparse
+import contextlib
 import copy
 import json
 import os
@@ -19,6 +30,7 @@ import time
 import cv2
 import numpy as np
 import torch
+import torch.nn.functional as F
 
 TOOLS_DIR = os.path.dirname(os.path.abspath(__file__))
 REPO_ROOT = os.path.dirname(TOOLS_DIR)
@@ -50,6 +62,21 @@ def parse_args():
                         "会严重低估(train.py 只更新 task.model)。")
     p.add_argument("--device", type=str,
                    default="cuda:0" if torch.cuda.is_available() else "cpu")
+    p.add_argument("--dump", type=str, default="",
+                   help="可选:逐句结果 jsonl(sent_id/ok/iou/score/pred"
+                        "[rerank 时另含 vscore/rerank_scores/rerank_boxes])写出路径")
+    p.add_argument("--rerank", type=str, default="",
+                   help="E 线二段重排:verifier ckpt 路径(架构从 "
+                        "tools/verifier_gft.py 导入,单一来源)。启用后每句候选"
+                        "现算特征重打分再取 top-1;默认空 = 存量 top-1 协议,行为不变")
+    p.add_argument("--rerank-topk", type=int, default=20,
+                   help="重排候选数:det 分降序截前 K(默认 20,与挖掘口径一致)")
+    p.add_argument("--rerank-alpha", type=float, default=0.0,
+                   help="句内 znorm det 分融合权重(E 线 train 内部最优 = 0 纯 "
+                        "verifier,零 val 选择;默认 0)")
+    p.add_argument("--rerank-boxreg", type=str, default="",
+                   help="② 框回归头 ckpt(tools/boxreg_gft.py BoxReg,同 1288 维"
+                        "特征):verifier 选出 top-1 后对其做 Δ(xywh) 微调再评 IoU")
     return p.parse_args()
 
 
@@ -79,6 +106,173 @@ class _PrintLogger(object):
 
     def info(self, msg):
         pass
+
+
+class CandidateReranker(object):
+    """E 线二段重排:每句候选现算特征 → verifier 重打分排序。
+
+    逐字移植自他机 test_refcoco.py 的 CandidateReranker(见
+    /root/关键文件/关键脚本.txt),两处适配:Verifier 架构从
+    tools/verifier_gft.py 导入(本仓库单一来源);CLIP 权重固定
+    weights/chinese_clip_vitb16_full.bin(与他机同款 cn_clip 原生 ckpt)。
+    特征与挖掘路径同协议(tools/mine_feats_gft.py + tools/mine_clip_gft.py),
+    拼接顺序 [FPN RoI-256(P3-P6 按框面积分层 RoIAlign 7×7 均值池化)| 检测器
+    文本塔 pooled-1024 | geom-6(原图归一化 x1,y1,x2,y2,w,h)| det 分-1 |
+    冻结 CLIP 裁框余弦分-1] = 1288 维;候选 = det 分降序前 K(默认 20,同挖掘
+    TopK);退化裁剪 CLIP 分记 -1(同口径)。FPN 输出经 forward hook 取自当句
+    推理前向,与候选同源。
+    """
+
+    STRIDES = [8, 16, 32, 64]
+    DIM_ROI, DIM_TEXT, DIM_GEOM, DIM_DET = 256, 1024, 6, 1
+
+    def __init__(self, ckpt, model, device, topk=20, alpha=0.0, boxreg=""):
+        from verifier_gft import Verifier  # noqa: 架构单一来源(tools/)
+        dim_in = self.DIM_ROI + self.DIM_TEXT + self.DIM_GEOM + self.DIM_DET + 1
+        self.verifier = Verifier(dim_in=dim_in)
+        vck = torch.load(ckpt, map_location="cpu", weights_only=False)
+        self.verifier.load_state_dict(vck["state_dict"])  # 键/形状不符即报错
+        self.verifier.eval().to(device)
+        self.boxreg = None
+        if boxreg:
+            from boxreg_gft import BoxReg  # noqa: 同特征 1288 维
+            self.boxreg = BoxReg(dim_in=dim_in)
+            bck = torch.load(boxreg, map_location="cpu", weights_only=False)
+            self.boxreg.load_state_dict(bck["state_dict"])
+            self.boxreg.eval().to(device)
+        self.model = model
+        self.device = device
+        self.topk = topk
+        self.alpha = alpha
+
+        from cn_clip import clip as cnclip  # 延迟导入:存量评测不依赖 cn_clip
+        self._cnclip = cnclip
+        from PIL import Image
+        self._Image = Image
+        self._clip, self._clip_pre = cnclip.load_from_name(
+            os.path.join(REPO_ROOT, "weights", "chinese_clip_vitb16_full.bin"),
+            device=device, vision_model_name="ViT-B-16",
+            text_model_name="RoBERTa-wwm-ext-base-chinese",
+            input_resolution=224)
+        self._clip.eval()
+
+        self._fpn_out = None  # 最近一次前向的 FPN 输出(P3-P6)
+        model.fpn.register_forward_hook(self._grab_fpn)
+
+    def _grab_fpn(self, _mod, _inp, out):
+        self._fpn_out = out
+
+    def _amp(self):
+        """CLIP 半精度走 autocast(权重保持 fp32;model.half() 会踩 cn_clip
+        视觉塔 LayerNorm 的 Float/Half 崩);CPU 冒烟退化为 fp32。"""
+        if str(self.device).startswith("cuda"):
+            return torch.autocast("cuda", dtype=torch.float16)
+        return contextlib.nullcontext()
+
+    @torch.no_grad()
+    def _clip_text(self, sent):
+        toks = self._cnclip.tokenize([sent]).to(self.device)
+        with self._amp():
+            e = self._clip.encode_text(toks)
+        return F.normalize(e.float(), dim=-1)[0].cpu()
+
+    @torch.no_grad()
+    def _clip_crops(self, img_bgr, boxes, w, h, temb):
+        """逐框原图裁剪 → CLIP 视觉塔 → 与句嵌入余弦;退化裁剪(<2px)记 -1。"""
+        rgb = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2RGB)
+        ih, iw = rgb.shape[:2]
+        out = [-1.0] * len(boxes)
+        buf, idxs = [], []
+        for bi, (x1, y1, x2, y2) in enumerate(boxes.tolist()):
+            xa = int(max(0.0, np.floor(min(x1, w))))
+            ya = int(max(0.0, np.floor(min(y1, h))))
+            xb = int(min(iw, np.ceil(min(max(x2, 0.0), w))))
+            yb = int(min(ih, np.ceil(min(max(y2, 0.0), h))))
+            if xb - xa < 2 or yb - ya < 2:
+                continue
+            buf.append(self._clip_pre(self._Image.fromarray(rgb[ya:yb, xa:xb])))
+            idxs.append(bi)
+        if not buf:
+            return torch.tensor(out, dtype=torch.float32)
+        with self._amp():
+            x = torch.stack(buf).to(self.device)
+            emb = self._clip.encode_image(x)
+        emb = F.normalize(emb.float(), dim=-1).cpu()
+        for bi, e in zip(idxs, emb):
+            out[bi] = float(e @ temb)
+        return torch.tensor(out, dtype=torch.float32)
+
+    @torch.no_grad()
+    def _roi_feats(self, meta, boxes):
+        """FPN P3-P6 分层 RoIAlign 均值池化 → [K,256](镜像挖掘口径)。"""
+        K = len(boxes)
+        M = np.array(meta["warp_matrix"][0], dtype=np.float64)
+        ih, iw = meta["img"].shape[2:]
+        out = torch.zeros(K, self.DIM_ROI)
+        boxes_w, lvls = [], []
+        for (x1, y1, x2, y2) in boxes.tolist():
+            pts3 = np.concatenate(
+                [np.array([[x1, y1], [x2, y2]], dtype=np.float64),
+                 np.ones((2, 1))], axis=1).T  # 3x2
+            wp = (M @ pts3)[:2] if M.shape[0] > 2 else M @ pts3
+            wx1 = float(np.clip(wp[0, 0], 0, iw))
+            wy1 = float(np.clip(wp[1, 0], 0, ih))
+            wx2 = float(np.clip(wp[0, 1], 0, iw))
+            wy2 = float(np.clip(wp[1, 1], 0, ih))
+            wx1, wx2 = min(wx1, wx2), max(wx1, wx2)
+            wy1, wy2 = min(wy1, wy2), max(wy1, wy2)
+            bw, bh = wx2 - wx1, wy2 - wy1
+            if bw < 1 or bh < 1:
+                lvls.append(-1)
+                boxes_w.append(None)
+                continue
+            lvl = int(np.clip(
+                np.floor(np.log2(np.sqrt(bw * bh) / 224.0) + 4.0) - 2, 0, 3))
+            s = self.STRIDES[lvl]
+            boxes_w.append([wx1 / s, wy1 / s, wx2 / s, wy2 / s])
+            lvls.append(lvl)
+        from torchvision.ops import roi_align
+        for lvl in range(4):
+            idx = [j for j, l in enumerate(lvls) if l == lvl]
+            if not idx:
+                continue
+            bx = torch.tensor([boxes_w[j] for j in idx],
+                              dtype=torch.float32, device=self.device)
+            bx = torch.cat([torch.zeros(len(bx), 1, device=self.device), bx], dim=1)
+            f = roi_align(self._fpn_out[lvl], bx, output_size=(7, 7),
+                          spatial_scale=1.0, aligned=True).mean(dim=(2, 3))
+            for j, ft in zip(idx, f):
+                out[j] = ft.half().float().cpu()  # mirror: 挖掘 shard 按 fp16 存
+        return out
+
+    @torch.no_grad()
+    def score(self, sent, emb, img, meta, det, w, h):
+        """对单句候选重打分。det: [N,5] 原图坐标(任意序);返回
+        (final_scores [K'], 候选列表),候选 = det 分降序前 topk(同挖掘)。"""
+        cand = sorted(det, key=lambda v: -float(v[-1]))[: self.topk]
+        boxes = np.array([c[:4] for c in cand],
+                         dtype=np.float32).reshape(-1, 4)
+        d_s = torch.tensor([c[4] for c in cand], dtype=torch.float32)
+        roi = self._roi_feats(meta, boxes)
+        text = emb[0].detach().half().float().cpu()  # mirror: shard 按 fp16 存
+        g = torch.from_numpy(np.stack(
+            [boxes[:, 0] / w, boxes[:, 1] / h, boxes[:, 2] / w, boxes[:, 3] / h,
+             (boxes[:, 2] - boxes[:, 0]) / w, (boxes[:, 3] - boxes[:, 1]) / h],
+            axis=1).astype(np.float32))
+        temb = self._clip_text(sent)
+        clp = self._clip_crops(img, boxes, float(w), float(h), temb)
+        K = len(cand)
+        x = torch.cat([roi, text.unsqueeze(0).expand(K, self.DIM_TEXT), g,
+                       d_s.unsqueeze(1), clp.unsqueeze(1)], dim=1)
+        v = self.verifier(x.to(self.device)).float().cpu()
+        d = None
+        if self.boxreg is not None:
+            d = self.boxreg(x.to(self.device)).float().cpu()
+        if self.alpha > 0:  # 同 verifier_gft.sweep:句内 znorm 后线性融合
+            dz = (d_s - d_s.mean()) / (d_s.std() + 1e-8)
+            vz = (v - v.mean()) / (v.std() + 1e-8)
+            return self.alpha * dz + (1 - self.alpha) * vz, cand, d
+        return v, cand, d
 
 
 def main():
@@ -122,7 +316,17 @@ def main():
         imgs = imgs[: args.max_refs]
 
     pipeline = Pipeline(cfg.data.val.pipeline, cfg.data.val.keep_ratio)
+    reranker = None
+    if args.rerank:
+        reranker = CandidateReranker(
+            args.rerank, model, args.device,
+            topk=args.rerank_topk, alpha=args.rerank_alpha,
+            boxreg=args.rerank_boxreg)
+        print("[rec] rerank: verifier dim=1288 topk={} α={} boxreg={}".format(
+            args.rerank_topk, args.rerank_alpha,
+            "on" if reranker.boxreg is not None else "off"), flush=True)
     n_ok = n_tot = 0
+    recs = []
     t0 = time.time()
     for i, info in enumerate(imgs):
         sent = texts.get(str(info["id"]))
@@ -150,23 +354,64 @@ def main():
             results = model.inference(meta)
         det = results[0].get(0, [])  # 单词表 -> 类 0:[N,5] xyxy + score
         n_tot += 1
+        ok, best_iou = 0, 0.0
+        vscores = None  # 每句重置,防空候选句泄漏上一句的框
+        cand = None
         if det:
-            top = max(det, key=lambda v: v[-1])
+            if reranker is not None:
+                # E 线重排:候选 det 分降序截前 K → verifier 重打分;按重排后取 top-1
+                vscores, cand, deltas = reranker.score(
+                    sent, emb, img, meta, det, w, h)
+                j = int(torch.argsort(vscores, descending=True)[0])
+                top = list(cand[j])
+                if deltas is not None:  # ② 框回归微调 top-1
+                    c = top[:4]
+                    bw, bh = max(c[2] - c[0], 1e-3), max(c[3] - c[1], 1e-3)
+                    d = deltas[j].tolist()
+                    top = [c[0] + d[0] * bw, c[1] + d[1] * bh,
+                           c[2] + d[2] * bw, c[3] + d[3] * bh, top[4]]
+            else:
+                top = max(det, key=lambda v: v[-1])
             px1, py1, px2, py2 = top[:4]
             for gx, gy, gw, gh in gt_by_img.get(info["id"], []):
                 ix = max(0, min(px2, gx + gw) - max(px1, gx))
                 iy = max(0, min(py2, gy + gh) - max(py1, gy))
                 inter = ix * iy
                 union = (px2 - px1) * (py2 - py1) + gw * gh - inter
+                iou = inter / union if union > 0 else 0.0
+                if iou > best_iou:
+                    best_iou = iou
                 if union > 0 and inter / union >= 0.5:
+                    ok = 1
                     n_ok += 1
                     break
+        if args.dump:
+            rec = dict(
+                sent_id=info["id"], ok=ok, iou=round(best_iou, 4),
+                score=round(float(top[-1]), 4) if det else None,
+                pred=[round(float(v), 1) for v in top[:4]] if det else None,
+            )
+            if reranker is not None and vscores is not None:
+                # rerank_scores/rerank_boxes 同 cand 序(det 分降序,与分数向量
+                # 对齐);选出的 top-1 另见 pred/score
+                rec.update(
+                    vscore=round(float(vscores.max()), 4),
+                    rerank_scores=[round(float(v), 4) for v in vscores],
+                    rerank_boxes=[[round(float(v), 1) for v in c[:4]]
+                                  for c in cand])
+            recs.append(rec)
         if (i + 1) % 200 == 0:
             print("[rec] {}/{} acc@0.5 = {:.4f} ({:.1f} ref/s)".format(
                 i + 1, len(imgs), n_ok / max(n_tot, 1),
                 (i + 1) / max(time.time() - t0, 1e-9)), flush=True)
     print("[rec] DONE: {}/{} = {:.4f} acc@0.5 (IoU>=0.5, top-1)".format(
         n_ok, n_tot, n_ok / max(n_tot, 1)))
+    if args.dump:
+        with open(args.dump, "w") as f:
+            for r in recs:
+                f.write(json.dumps(r) + "\n")
+        print("[rec] dumped {} per-sentence results -> {}".format(
+            len(recs), args.dump))
 
 
 if __name__ == "__main__":

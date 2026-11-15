@@ -131,3 +131,11 @@ mobileclip_blt.ts
 # local push tooling
 push_weights.sh
 push_weights.log
+
+.ipynb_checkpoints
+.claude
+weights/chinese_clip_rbt3_text.bin
+weights/chinese_clip_vitb16_full.bin
+config/enhanced_nanodet_cnclip_autolabel_416_s.yml
+config/enhanced_nanodet_cnclip_autolabel_416_s_smoke.yml
+config/enhanced_nanodet_cnclip_416_s.yml

@@ -92,7 +92,14 @@ def main(cfg_path, model_path, out_path, input_shape=None, opset=12, simplify=Tr
 
     model_cfg = copy.deepcopy(cfg.model)
     model_cfg.arch.pop("class_names", None)
-    model_cfg.arch.pop("text_encoder", None)
+    if model_cfg.arch.get("name") == "NanoDetTextFT":
+        # FT 版:文本塔是模型子模块,构造需要配置段;ONNX 图绕过它
+        # (TextCondWrapper 只走 backbone→fpn→head),指向仓库内权重即可构造
+        _repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        model_cfg.arch["text_encoder"]["ckpt_path"] = os.path.join(
+            _repo, "weights", "chinese_clip_rbt3_text.bin")
+    else:
+        model_cfg.arch.pop("text_encoder", None)
     model_cfg.arch.pop("templates", None)
     model = build_model(model_cfg)
     mode = load_raw_weights(model, model_path, _PrintLogger())

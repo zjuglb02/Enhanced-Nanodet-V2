@@ -13,10 +13,18 @@ The most codes are referenced from the NanoDet(https://github.com/RangiLyu/nanod
 
 20261006 Add NanoDet-Text: an open-vocabulary text-conditioned detector (frozen Chinese-CLIP RBT3 text tower + Enhanced NanoDet 416_s head, 1.55M deployable params), trained on 321k referring expressions; 57.76 / 55.91 / 56.03 / 40.47 Acc@0.5 on RefCOCO val / RefCOCO+ val / RefCOCOg val / Flickr30k Entities test. See section 6.  
 
+20261110 Second-stage candidate reranking lifts RefCOCO val to **73.82 Acc@0.5** (+5.95 over the detector): a 0.8M verifier rescores the detector's top-20 candidates from 1288-dim features, plus a box-regression refiner; also fixes a PyTorch-Lightning resume bug that shifted the cosine lr schedule by one epoch after any crash-resume. See section 6.3.  
+
 
 
 
 ## 3. Detail
+
+<p align="center"><img src="images/enhanced_nanodet_architecture.png" width="640"></p>
+
+<details><summary>Network dataflow (640×640, g config)</summary>
+<p align="center"><img src="images/enhanced_nanodet_network.png" width="900"></p>
+</details>
 
 ### 3.1 neck improvement
 
@@ -144,6 +152,12 @@ PS:
 
 **NanoDet-Text** extends Enhanced NanoDet into an open-vocabulary, text-conditioned detector: the query text is encoded by a frozen **RBT3** text tower (the smallest Chinese-CLIP BERT: 3 transformer layers, 38.7M params, 1024-d output — the official text tower paired with cn-clip-RN50) and injected per-sample into the detection head (`nanodet_text/`), so the 416_s detector (6.0M params during training incl. the text-conditioned and aux heads, 1.55M deployable; text tower kept separately, frozen) localizes whatever the sentence refers to — one forward pass, zero VLM calls. Base model trained on 321k referring expressions (RefCOCO + RefCOCO+ + RefCOCOg train), 12 epochs.
 
+<p align="center"><img src="images/nanodet_text_architecture.png" width="640"></p>
+
+<details><summary>Network dataflow (640×640, g config)</summary>
+<p align="center"><img src="images/nanodet_text_network.png" width="900"></p>
+</details>
+
 - Config: `config/refcoco_text_416_s_merged_rbt3.yml`; snapshot: `workspace/refcoco_text_416_s_merged_rbt3/epoch_snapshots/model_epoch12.ckpt`
 - Text tower: `weights/chinese_clip_rbt3_text.bin` (extracted from OFA-Sys/chinese-clip-rn50 by `tools/prepare_rn50_rbt3.py`); sentence embeddings: `tools/build_merged_rbt3.py`
 - Eval: `python tools/test_refcoco.py --config <cfg> --model <ckpt> --ref-json <val.json> --texts <texts.json> --img-dir <images> --weights raw`
@@ -171,6 +185,32 @@ PS:
 
 - Joint training on sentences + Flickr phrases degraded *both* domains together, while single-domain training lifted one and accelerated forgetting of the other — the two query styles interfere bidirectionally.
 - Current best practice is therefore **domain specialists**: the merged model above for sentence queries; phrase-domain training for noun-phrase queries was explored but paused.
+
+### 6.3 Two-stage candidate reranking: 73.82 Acc@0.5 on RefCOCO val
+
+<p align="center"><img src="images/rerank_pipeline.png" width="880"></p>
+
+The detector is frozen after training; a second stage rescores its candidates per sentence. For every sentence the detector's top-20 boxes (by det score) are described by a **1288-dim vector**: FPN RoI pooled 256 (P3–P6 area-stratified RoIAlign, mean-pooled) | detector text-tower embedding 1024 | normalized box geometry 6 | det score 1 | frozen Chinese-CLIP crop-to-sentence cosine 1. A **verifier** (0.8M-param MLP) is trained listwise on mined train-split candidates (321k sentences, label = IoU ≥ 0.5): in-sentence softmax CE over candidates + 0.3 × BCE; sentence prediction = argmax verifier score. An optional **box-regression head** (same input, SmoothL1 on Δxywh to the GT) refines the selected box.
+
+| Stage | RefCOCO val Acc@0.5 (10,834) |
+|---|:---:|
+| Detector (640_g + RBT3, K=30 fp32, 12 ep, ep10–12 weight-soup) | 67.87 |
+| + verifier rerank | 73.61 |
+| + verifier + box regression | **73.82** |
+
+- Reranking adds **+5.7pp** over the detector — the verifier's gain scales with base-detector quality, since cleaner base candidates mean better-ranked training features (an earlier K=24 base with a corrupted lr schedule gained only +3.1pp from the identical pipeline).
+- Box regression adds +0.21 here (was +0.55 on the weaker base): the stronger the detector, the less left to fix.
+- Base-detector upgrades: (a) crash-resume lr fix — PL 1.8 saved the checkpoint *before* the scheduler's epoch step, so every resume re-stepped the cosine anchor one epoch ahead; `schedule.lr_schedule.explicit_epoch_lr: true` recomputes the lr as a pure function of the epoch (bit-exact 11/11 epochs in production); (b) total batch 24→30 (more in-batch negatives for the distractor loss), fp32, 10/GPU × 3.
+- Tools: `tools/mine_feats_gft.py` / `mine_clip_gft.py` (candidate mining), `verifier_gft.py` / `boxreg_gft.py` (heads), official eval: `tools/test_refcoco.py --rerank <verifier.pt> --rerank-alpha 0 [--rerank-boxreg <boxreg.pt>]`.
+
+**ONNX export** (text embedding as a graph input `text_emb [B, embed_dim]`; the text tower stays outside the graph — encode sentences in PyTorch with the tower shipped inside the `.pth` checkpoint, `model.text_encoder.*`):
+
+```bash
+python tools/export_text_onnx.py \
+  --cfg_path config/refcoco_text_640_g_merged_rbt3ft_k30.yml \
+  --model_path weights/nanodet_text_640g_rbt3_k30_soup.pth \
+  --out_path onnx_weights/nanodet_text_640g_rbt3_k30.onnx
+```
 
 ## 7. Acknowledge
 
