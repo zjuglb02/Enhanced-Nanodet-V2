@@ -40,12 +40,15 @@ class CLIPRbt3TextEncoderFT(torch.nn.Module):
     Args:
         ckpt_path (str): tools/prepare_rbt3_lean.py 产出的文本塔权重
             (weights/chinese_clip_rbt3_text.bin,键 bert.* + text_projection)。
+            None 仅允许配合 allow_checkpoint_init=True 做完整 detector checkpoint 恢复。
         context_length (int): tokenize 定长,与 cn_clip 一致(52)。
         grad_checkpointing (bool): BertModel 梯度检查点(省显存换重算,默认关)。
+        allow_checkpoint_init (bool): 无基础权重时仅构造形状,首次 embed 前强制
+            要求完整 checkpoint 覆盖校验;默认关。
     """
 
-    def __init__(self, ckpt_path, context_length=DEFAULT_CONTEXT_LENGTH,
-                 grad_checkpointing=False):
+    def __init__(self, ckpt_path=None, context_length=DEFAULT_CONTEXT_LENGTH,
+                 grad_checkpointing=False, allow_checkpoint_init=False):
         super(CLIPRbt3TextEncoderFT, self).__init__()
         from cn_clip.clip.configuration_bert import BertConfig
         from cn_clip.clip.modeling_bert import BertModel
@@ -54,18 +57,29 @@ class CLIPRbt3TextEncoderFT(torch.nn.Module):
         self.tokenizer = _tokenizer
         self.context_length = context_length
         bert = BertModel(BertConfig(**_BERT_CFG))
-        sd = load_clip_state_dict(ckpt_path)
-        bert_sd = {k[len("bert."):]: v for k, v in sd.items() if k.startswith("bert.")}
-        proj = sd.get("text_projection")
-        assert proj is not None, "ckpt 缺 text_projection: {}".format(ckpt_path)
-        missing, unexpected = bert.load_state_dict(bert_sd, strict=False)
-        bad = [k for k in missing if "pooler" not in k]
-        assert not bad and not unexpected, (
-            "RBT3 权重加载异常: missing={} unexpected={}".format(bad[:3], unexpected[:3])
-        )
+        if ckpt_path:
+            sd = load_clip_state_dict(ckpt_path)
+            bert_sd = {k[len("bert."):]: v for k, v in sd.items() if k.startswith("bert.")}
+            proj = sd.get("text_projection")
+            assert proj is not None, "ckpt 缺 text_projection: {}".format(ckpt_path)
+            missing, unexpected = bert.load_state_dict(bert_sd, strict=False)
+            bad = [k for k in missing if "pooler" not in k]
+            assert not bad and not unexpected, (
+                "RBT3 权重加载异常: missing={} unexpected={}".format(bad[:3], unexpected[:3])
+            )
+        else:
+            assert allow_checkpoint_init, (
+                "未提供 RBT3 基础权重。仅评测/挖掘可显式设置 "
+                "allow_checkpoint_init=True,随后必须由完整 detector checkpoint "
+                "覆盖全部 text_encoder.* 张量"
+            )
+            # 仅构造形状;embed 前会强制检查完整 checkpoint 已恢复,避免随机权重泄漏。
+            proj = torch.empty(768, 1024)
         self.bert = bert
         self.text_projection = torch.nn.Parameter(proj.clone())
         self.embed_dim = int(self.text_projection.shape[1])
+        self.requires_full_checkpoint = not bool(ckpt_path)
+        self.checkpoint_restored = not self.requires_full_checkpoint
         if grad_checkpointing and hasattr(self.bert, "set_grad_checkpointing"):
             self.bert.set_grad_checkpointing(True)
         self._freeze_prefix()
@@ -97,18 +111,38 @@ class CLIPRbt3TextEncoderFT(torch.nn.Module):
         """可训练参数(冒烟校验用:应为 layer.1/layer.2 + text_projection)。"""
         return [p for p in self.parameters() if p.requires_grad]
 
+    def mark_checkpoint_restored(self):
+        """仅供完整 detector checkpoint 严格覆盖校验通过后调用。"""
+        self.checkpoint_restored = True
+
+    def _assert_ready(self):
+        assert (not self.requires_full_checkpoint) or self.checkpoint_restored, (
+            "文本塔仍为未初始化的 checkpoint-only 构造:请先加载完整 detector "
+            "checkpoint 并通过 text_encoder.* 全覆盖校验"
+        )
+
     def tokenize(self, texts):
         from cn_clip.clip import tokenize
 
         return tokenize(list(texts), context_length=self.context_length).to(self.device)
 
+    def embed_ids_with_states(self, ids):
+        """一次前向返回 pooled embedding、token contextual states 和非 PAD mask。"""
+        self._assert_ready()
+        pad_index = self.tokenizer.vocab["[PAD]"]
+        text_mask = ids.ne(pad_index)
+        attn_mask = text_mask.to(self.bert.embeddings.word_embeddings.weight.dtype)
+        seq = self.bert(ids, attention_mask=attn_mask)[0]  # [B,L,768]
+        x = seq[:, 0, :] @ self.text_projection  # [CLS] 位置投影,同 cn_clip encode_text
+        return F.normalize(x, dim=-1), seq, text_mask
+
     def embed_ids(self, ids):
         """ids: LongTensor [n, L] -> L2 归一化嵌入 [n, D];**带梯度**。"""
-        pad_index = self.tokenizer.vocab["[PAD]"]
-        attn_mask = ids.ne(pad_index).to(self.bert.embeddings.word_embeddings.weight.dtype)
-        x = self.bert(ids, attention_mask=attn_mask)[0]
-        x = x[:, 0, :] @ self.text_projection  # [CLS] 位置投影,同 cn_clip encode_text
-        return F.normalize(x, dim=-1)
+        return self.embed_ids_with_states(ids)[0]
+
+    @torch.no_grad()
+    def embed_texts_with_states(self, texts):
+        return self.embed_ids_with_states(self.tokenize(texts))
 
     @torch.no_grad()
     def embed_texts(self, texts):

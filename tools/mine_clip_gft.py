@@ -16,6 +16,7 @@ rbt-base,同 preprocess),打分口径与 rerank_clip.py 一致。
   python tools/mine_clip_gft.py --split train
 """
 import argparse
+import contextlib
 import glob
 import json
 import os
@@ -48,18 +49,25 @@ def mine_split(args):
     from PIL import Image
 
     torch.set_num_threads(8)  # 默认全核会与 dataloader 等互相踩踏
-    device = "cuda"
+    device = args.device
+
+    def amp():
+        if str(device).startswith("cuda"):
+            return torch.autocast("cuda", dtype=torch.float16)
+        return contextlib.nullcontext()
+
     model, preprocess = cnclip.load_from_name(
-        CLIP_CKPT, device=device, vision_model_name="ViT-B-16",
+        args.clip_ckpt, device=device, vision_model_name="ViT-B-16",
         text_model_name="RoBERTa-wwm-ext-base-chinese", input_resolution=224)
     # 半精度用 autocast(权重保持 fp32):cn_clip 视觉塔 LayerNorm 硬编码
     # x.type(float32),model.half() 会 Float/Half 崩;autocast 下
     # LayerNorm/softmax 自动走 fp32、矩阵乘走 fp16 tensor core。
     model.eval()
 
-    texts = json.load(open(TEXTS))
+    texts = json.load(open(os.path.join(args.data_dir, "texts.json")))
     fname = {}
-    with open(REF_JSON[args.split]) as f:
+    ref_json = os.path.join(args.data_dir, "ref_{}.json".format(args.split))
+    with open(ref_json) as f:
         for im in json.load(f)["images"]:
             fname[im["id"]] = im["file_name"]
 
@@ -77,7 +85,7 @@ def mine_split(args):
 
         # 句文本塔嵌入:每句一次(shard 内按 256 句一批)
         temb = []
-        with torch.no_grad(), torch.autocast("cuda", dtype=torch.float16):
+        with torch.no_grad(), amp():
             for i in range(0, len(recs), 256):
                 sents = [texts[str(r["sent_id"])] for r in recs[i:i + 256]]
                 toks = cnclip.tokenize(sents).to(device)
@@ -92,7 +100,7 @@ def mine_split(args):
         def flush():
             if not buf:
                 return
-            with torch.no_grad(), torch.autocast("cuda", dtype=torch.float16):
+            with torch.no_grad(), amp():
                 x = torch.stack(buf).to(device)
                 emb = model.encode_image(x)
             emb = F.normalize(emb.float(), dim=-1).cpu()
@@ -109,7 +117,7 @@ def mine_split(args):
             fn = fname[r["sent_id"]]
             rgb = cache.pop(fn, None)
             if rgb is None:
-                img = cv2.imread(os.path.join(IMG_DIR, fn))
+                img = cv2.imread(os.path.join(args.img_dir, fn))
                 rgb = cv2.cvtColor(img, cv2.COLOR_BGR2RGB) if img is not None else None
             if rgb is not None:
                 cache[fn] = rgb
@@ -128,7 +136,7 @@ def mine_split(args):
                         continue  # 退化裁剪保持 -1
                     buf.append(preprocess(Image.fromarray(rgb[ya:yb, xa:xb])))
                     pairs.append((ri, bi))
-            if len(buf) >= BATCH:
+            if len(buf) >= args.batch_size:
                 flush()
             if (ri + 1) % 1000 == 0:
                 print("[mc] p{} shard {:04d} 进度 {}/{} ({:.0f}s 累计)".format(
@@ -148,6 +156,12 @@ def main():
     ap.add_argument("--split", default="train", choices=["train", "val"])
     ap.add_argument("--range", default="0:9999")
     ap.add_argument("--out-dir", default=OUT_DIR)
+    ap.add_argument("--data-dir", default=MERGED,
+                    help="含 ref_<split>.json 与 texts.json 的数据目录")
+    ap.add_argument("--img-dir", default=IMG_DIR, help="COCO 图像目录或统一图池")
+    ap.add_argument("--clip-ckpt", default=CLIP_CKPT)
+    ap.add_argument("--device", default="cuda", help="cuda / cuda:0 / cpu(仅小规模冒烟)")
+    ap.add_argument("--batch-size", type=int, default=BATCH)
     args = ap.parse_args()
     os.makedirs(args.out_dir, exist_ok=True)
     mine_split(args)

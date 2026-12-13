@@ -139,3 +139,10 @@ weights/chinese_clip_vitb16_full.bin
 config/enhanced_nanodet_cnclip_autolabel_416_s.yml
 config/enhanced_nanodet_cnclip_autolabel_416_s_smoke.yml
 config/enhanced_nanodet_cnclip_416_s.yml
+
+# V4/V6 rerank local artifacts (keep on disk, never push)
+weights/nanodet_text_rerank_verifier_set_v4.pth
+weights/nanodet_text_rerank_spatial_a_ep4.pth
+weights/nanodet_text_rerank_spatial_s_ep4.pth
+weights/nanodet_text_rerank_spatial_c_ep4.pth
+train_val_log/refcoco_rerank_v4_v6_k30/

@@ -6,7 +6,7 @@ Canonical filenames (as embedded in README.md):
     enhanced_nanodet_network.png        detector dataflow (640x640, g)
     nanodet_text_architecture.png       NanoDet-Text block diagram
     nanodet_text_network.png            NanoDet-Text dataflow (640x640, g)
-    rerank_pipeline.png                 two-stage rerank pipeline (73.82)
+    rerank_pipeline.png                 two-stage rerank pipeline (82.66, V4 + stage-2)
 
 Each figure below is a self-contained renderer; free names (ax, fig, helpers)
 resolve as closures, so output is identical to the standalone scripts these
@@ -794,7 +794,7 @@ def fig3_text_arch(out_dir):
     rbox(8.75, 0.44, 4.15, 0.64, '#1F6F5C', '#14503F', lw=1.5, r=0.12)
     ax.text(10.825, 0.92, 'RefCOCO val Acc@0.5:', ha='center', va='center',
             fontsize=9.3, color='#D9EFE8', zorder=4)
-    ax.text(10.825, 0.64, '67.87 detector  →  73.82 with two-stage rerank',
+    ax.text(10.825, 0.64, '67.87 detector  →  82.66 with two-stage rerank',
             ha='center', va='center', fontsize=10.2, fontweight='bold',
             color='white', zorder=4)
 
@@ -1215,7 +1215,7 @@ def fig4_text_net(out_dir):
     return os.path.join(out_dir, 'nanodet_text_network.png')
 
 def fig5_rerank(out_dir):
-    """Two-stage rerank pipeline: detector -> verifier -> box-reg (67.87/73.61/73.82)."""
+    """Two-stage rerank pipeline: detector -> V4 set verifier -> box-reg + V6 spatial stage-2 (67.87/82.36/82.59/82.66)."""
     #!/usr/bin/env python3
     """Figure 5/5 — Two-stage candidate reranking pipeline (horizontal, NEW figure).
 
@@ -1332,12 +1332,12 @@ def fig5_rerank(out_dir):
 
 
     # ---------------- header ----------------
-    t_title = ax.text(W / 2, 6.20, 'Two-Stage Candidate Reranking — 73.82 '
+    t_title = ax.text(W / 2, 6.20, 'Two-Stage Candidate Reranking — 82.66 '
                       'Acc@0.5 on RefCOCO val', ha='center', va='center',
                       fontsize=17.5, fontweight='bold', color=INK)
-    t_sub = ax.text(W / 2, 5.87, 'A 0.8M verifier and a box regressor rescore the '
-                    'frozen detector’s top-20 candidates — +5.95 pp, '
-                    'detector untouched, zero VLM calls',
+    t_sub = ax.text(W / 2, 5.87, 'A 0.53M set verifier, box regressor and spatial '
+                    'stage-2 rescore the frozen detector’s top-20 — '
+                    '+14.79 pp, zero VLM calls',
                     ha='center', va='center', fontsize=10.5, color=SEC)
 
     # dashed-key legend (top right, on the subtitle line)
@@ -1365,15 +1365,17 @@ def fig5_rerank(out_dir):
                     ('FPN RoI 256 | text embedding 1024', False, 'normal', 9.5),
                     ('geometry 6 | det score 1', False, 'normal', 9.9),
                     ('CLIP crop cosine 1', False, 'normal', 9.9)]),
-        dict(x=7.97, key='amber', num='3', title='Verifier MLP (0.8M)', dash=False,
+        dict(x=7.97, key='amber', num='3', title='Set verifier V4 (0.53M)', dash=False,
              lines=[('listwise softmax CE + 0.3·BCE', False, 'normal'),
-                    ('over each sentence’s candidates', False, 'normal'),
+                    ('V4: text cross-attn + candidate', False, 'normal'),
+                    ('self-attn + per-head geometry bias', False, 'normal'),
                     ('labels mined at IoU ≥ 0.5', False, 'normal'),
-                    ('prediction = argmax score (α = 0)', False, 'normal')]),
-        dict(x=11.70, key='teal', num='4', title='Box regression head', dash=False,
-             lines=[('SmoothL1 regression of', False, 'normal'),
-                    ('Δx, Δy, Δw, Δh', True, 'normal'),
-                    ('of the selected box', False, 'normal')]),
+                    ('prediction = argmax (α = 0)', False, 'normal')]),
+        dict(x=11.70, key='teal', num='4', title='Box reg + stage-2', dash=False,
+             lines=[('SmoothL1 Δx, Δy, Δw, Δh', True, 'normal'),
+                    ('on the selected box', False, 'normal'),
+                    ('V6 spatial re-ranks V4 top-5', False, 'normal'),
+                    ('(82.66 = authorized diagnostic)', False, 'normal')]),
     ]
 
     audit_objs = []          # (name, text_artist, kind, x0card)
@@ -1407,11 +1409,11 @@ def fig5_rerank(out_dir):
                tc=PAL['blue']['title'])
     t_cap1 = ax.text((G1L + G1R) / 2, 3.80, 'detector', ha='center', va='center',
                      fontsize=9.8, color=SEC, zorder=4)
-    cb3 = chip((G3L + G3R) / 2, YMID, '73.61', 'white', PAL['amber']['edge'],
+    cb3 = chip((G3L + G3R) / 2, YMID, '82.36', 'white', PAL['amber']['edge'],
                tc=PAL['amber']['title'])
-    t_cap3 = ax.text((G3L + G3R) / 2, 3.80, '+ verifier', ha='center', va='center',
-                     fontsize=9.8, color=SEC, zorder=4)
-    cb4 = chip(13.94, CT, '73.82', 'white', PAL['teal']['edge'],
+    t_cap3 = ax.text((G3L + G3R) / 2, 3.80, '+ V4 verifier', ha='center', va='center',
+                     fontsize=9.4, color=SEC, zorder=4)
+    cb4 = chip(13.94, CT, '82.66', 'white', PAL['teal']['edge'],
                tc=PAL['teal']['title'])
 
     # final stage -> evaluation band
@@ -1420,18 +1422,21 @@ def fig5_rerank(out_dir):
     # ---------------- results band (full width, olive) ----------------
     rbox(0.51, 1.40, 13.98, 1.00, PAL['olive']['fill'], PAL['olive']['edge'])
     band_w = segline(
-        [('RefCOCO val Acc@0.5 —  detector ', False, PAL['olive']['title'], 13.0),
+        [('RefCOCO val —  detector ', False, PAL['olive']['title'], 13.0),
          ('67.87', True, PAL['olive']['title'], 13.0),
-         ('  →  + verifier ', False, PAL['olive']['title'], 13.0),
-         ('73.61', True, PAL['olive']['title'], 13.0),
+         ('  →  + V4 verifier ', False, PAL['olive']['title'], 13.0),
+         ('82.36', True, PAL['olive']['title'], 13.0),
          ('  →  + box reg ', False, PAL['olive']['title'], 13.0),
-         ('73.82', True, PAL['olive']['title'], 13.0),
-         ('   (+5.95 pp total)', False, PAL['olive']['title'], 13.0)],
+         ('82.59', True, PAL['olive']['title'], 13.0),
+         ('  →  + spatial ', False, PAL['olive']['title'], 13.0),
+         ('82.66', True, PAL['olive']['title'], 13.0),
+         ('   (+14.79 pp)', False, PAL['olive']['title'], 13.0)],
         W / 2, 1.90)
 
     # ---------------- eval command ----------------
     t_cmd = ax.text(W / 2, 0.94, 'Official eval:  tools/test_refcoco.py --rerank '
-                    'verifier.pt --rerank-alpha 0 [--rerank-boxreg boxreg.pt]',
+                    'verifier_set_v4.pt --rerank-alpha 0 --rerank-stage2 a_ep4.pt '
+                    '[--rerank-boxreg boxreg.pt]',
                     ha='center', va='center', fontsize=9.5, fontfamily=MONO,
                     color=SEC, zorder=4)
 
@@ -1465,13 +1470,13 @@ def fig5_rerank(out_dir):
         print('%-12s x [%6.2f, %6.2f]  lim [%6.2f, %6.2f]%s'
               % (nm, a0, a1, lo, hi, '' if (a0 >= lo and a1 <= hi) else '  !!'))
 
-    for nm, bx, bl, br in [('chip67.87', cb1, G1L, G1R), ('chip73.61', cb3, G3L, G3R)]:
+    for nm, bx, bl, br in [('chip67.87', cb1, G1L, G1R), ('chip82.36', cb3, G3L, G3R)]:
         flag(nm, bx[0] >= bl + 0.05 and bx[1] <= br - 0.05)
         print('%-12s x [%6.2f, %6.2f]  gap [%6.2f, %6.2f]' % (nm, bx[0], bx[1], bl, br))
-    flag('chip73.82', cb4[0] >= 11.70 + 0.10 and cb4[1] <= 14.49 - 0.10
+    flag('chip82.66', cb4[0] >= 11.70 + 0.10 and cb4[1] <= 14.49 - 0.10
          and cb4[2] < CT < cb4[3])
     print('%-12s x [%6.2f, %6.2f] y [%6.2f, %6.2f] straddles top %4.2f'
-          % ('chip73.82', cb4[0], cb4[1], cb4[2], cb4[3], CT))
+          % ('chip82.66', cb4[0], cb4[1], cb4[2], cb4[3], CT))
 
     for nm, t, lo, hi in [('cap-detector', t_cap1, G1L + 0.05, G1R - 0.05),
                           ('cap-verifier', t_cap3, G3L + 0.05, G3R - 0.05)]:

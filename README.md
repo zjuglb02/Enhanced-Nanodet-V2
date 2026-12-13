@@ -15,6 +15,8 @@ The most codes are referenced from the NanoDet(https://github.com/RangiLyu/nanod
 
 20261110 Second-stage candidate reranking lifts RefCOCO val to **73.82 Acc@0.5** (+5.95 over the detector): a 0.8M verifier rescores the detector's top-20 candidates from 1288-dim features, plus a box-regression refiner; also fixes a PyTorch-Lightning resume bug that shifted the cosine lr schedule by one epoch after any crash-resume. See section 6.3.  
 
+20261128 Candidate-set verifier V4 replaces the MLP rerank head: text cross-attention over the 52-token FT-tower sequence + candidate self-attention with per-head geometry bias (0.53M params, half the MLP size). RefCOCO val rises **67.87 → 82.36 → 82.59 (+box reg) → 82.66 (+ spatial stage-2)** Acc@0.5 (+14.79 pp over the detector; the MLP chain's 73.82 is superseded). Full-benchmark sweep: RefCOCO 82.66/86.42/77.39, RefCOCO+ 71.78/77.51/61.30, RefCOCOg 73.16/74.03 (val/testA/testB; RefCOCOg val/test). Also reproduces the other machine's V4/V6 line from source snapshots (47/47 archived tests) and its V6 negative result (spatial stage-2 fails the dev-promotion contract). See sections 6.3/6.4.
+
 
 
 
@@ -186,22 +188,38 @@ PS:
 - Joint training on sentences + Flickr phrases degraded *both* domains together, while single-domain training lifted one and accelerated forgetting of the other — the two query styles interfere bidirectionally.
 - Current best practice is therefore **domain specialists**: the merged model above for sentence queries; phrase-domain training for noun-phrase queries was explored but paused.
 
-### 6.3 Two-stage candidate reranking: 73.82 Acc@0.5 on RefCOCO val
+### 6.3 Two-stage candidate reranking: 82.66 Acc@0.5 on RefCOCO val
 
 <p align="center"><img src="images/rerank_pipeline.png" width="880"></p>
 
-The detector is frozen after training; a second stage rescores its candidates per sentence. For every sentence the detector's top-20 boxes (by det score) are described by a **1288-dim vector**: FPN RoI pooled 256 (P3–P6 area-stratified RoIAlign, mean-pooled) | detector text-tower embedding 1024 | normalized box geometry 6 | det score 1 | frozen Chinese-CLIP crop-to-sentence cosine 1. A **verifier** (0.8M-param MLP) is trained listwise on mined train-split candidates (321k sentences, label = IoU ≥ 0.5): in-sentence softmax CE over candidates + 0.3 × BCE; sentence prediction = argmax verifier score. An optional **box-regression head** (same input, SmoothL1 on Δxywh to the GT) refines the selected box.
+The detector is frozen after training; a second stage rescores its candidates per sentence. For every sentence the detector's top-20 boxes (by det score) are described by a **1288-dim vector**: FPN RoI pooled 256 (P3–P6 area-stratified RoIAlign, mean-pooled) | detector text-tower embedding 1024 | normalized box geometry 6 | det score 1 | frozen Chinese-CLIP crop-to-sentence cosine 1. The current **set verifier V4** (0.53M params) consumes those features *plus* the FT tower's 52-token sequence: masked text cross-attention → candidate self-attention with a per-head relative-geometry bias → FFN, trained listwise on mined train-split candidates (321k sentences, label = IoU ≥ 0.5; in-sentence softmax CE + 0.3 × BCE, prediction = argmax score, α = 0, zero val selection). An optional **box-regression head** (same input, SmoothL1 on Δxywh) refines the selected box, and an experimental **V6 spatial stage-2** re-ranks the verifier's top-5 with 49-token 7×7 RoI grids through a zero-initialized adapter.
 
 | Stage | RefCOCO val Acc@0.5 (10,834) |
 |---|:---:|
 | Detector (640_g + RBT3, K=30 fp32, 12 ep, ep10–12 weight-soup) | 67.87 |
-| + verifier rerank | 73.61 |
-| + verifier + box regression | **73.82** |
+| + set verifier V4 | 82.36 |
+| + V4 + box regression | 82.59 |
+| + V4 + box reg + V6 spatial stage-2 | **82.66** |
+| *(superseded 0.8M MLP verifier: 73.61 / 73.82)* | — |
 
-- Reranking adds **+5.7pp** over the detector — the verifier's gain scales with base-detector quality, since cleaner base candidates mean better-ranked training features (an earlier K=24 base with a corrupted lr schedule gained only +3.1pp from the identical pipeline).
-- Box regression adds +0.21 here (was +0.55 on the weaker base): the stronger the detector, the less left to fix.
-- Base-detector upgrades: (a) crash-resume lr fix — PL 1.8 saved the checkpoint *before* the scheduler's epoch step, so every resume re-stepped the cosine anchor one epoch ahead; `schedule.lr_schedule.explicit_epoch_lr: true` recomputes the lr as a pure function of the epoch (bit-exact 11/11 epochs in production); (b) total batch 24→30 (more in-batch negatives for the distractor loss), fp32, 10/GPU × 3.
-- Tools: `tools/mine_feats_gft.py` / `mine_clip_gft.py` (candidate mining), `verifier_gft.py` / `boxreg_gft.py` (heads), official eval: `tools/test_refcoco.py --rerank <verifier.pt> --rerank-alpha 0 [--rerank-boxreg <boxreg.pt>]`.
+- The V4 set verifier adds **+14.5pp** over the detector (the MLP head's +5.7pp on the identical base shows the gap was the rerank head, not features): letting the head attend to raw text tokens and to candidate–candidate relations beats re-weighting pooled features, at half the parameters.
+- Local numbers beat the other machine's V4 chain on the same snapshot code (8923/8948 vs 8893/8921, +30/+27 sentences).
+- The V6 spatial stage-2 is a **reproduced negative result**: under the fixed dev-promotion contract (S must beat the continued-training control C by ≥13 sentences) it gets no winner (S 5655 vs C+13 = 5657, short by 2); its 82.66 (+7 over 82.59) is a user-authorized diagnostic, not a promoted model.
+- Box regression adds +0.23 here (25 sentences; was +0.21 on the MLP chain): the stronger the rerank head, the less left to fix.
+- Base-detector upgrades carried from the previous line: (a) crash-resume lr fix — `schedule.lr_schedule.explicit_epoch_lr: true` recomputes the lr as a pure function of the epoch (bit-exact 11/11 epochs in production); (b) total batch 30 (more in-batch negatives), fp32.
+- Tools: `tools/mine_feats_gft.py` / `mine_clip_gft.py` / `mine_text_states_gft.py` (candidate/text-state mining), `verifier_set_gft.py` (V4 pack + training), `mine_roi_maps_gft.py` + `verifier_spatial_gft.py` (V6), `boxreg_gft.py`; released heads: `weights/nanodet_text_rerank_verifier_set_v4.pth`, `weights/nanodet_text_rerank_spatial_a_ep4.pth`; official eval: `tools/test_refcoco.py --rerank <verifier_set_v4.pth> --rerank-alpha 0 [--rerank-stage2 <a_ep4.pt>] [--rerank-boxreg <boxreg.pt>]`.
+
+### 6.4 Full-benchmark results (best chain: K30 + V4 + box reg + spatial stage-2)
+
+Acc@0.5, top-1, full splits, raw detector weights, `--checkpoint-text-init`:
+
+| Benchmark | val | testA | testB (RefCOCOg: test) |
+|---|:---:|:---:|:---:|
+| RefCOCO | **82.66** (8955/10834) | **86.42** (4889/5657) | **77.39** (3943/5095) |
+| RefCOCO+ | **71.78** (7722/10758) | **77.51** (4438/5726) | **61.30** (2997/4889) |
+| RefCOCOg | **73.16** (3582/4896) | **74.03** (7108/9602) | — |
+
+RefCOCO+ testB (pure-location expressions, no descriptive words) remains the structural low ground; RefCOCO testA (large objects) the high ground — consistent with a nano-scale detector.
 
 **ONNX export** (text embedding as a graph input `text_emb [B, embed_dim]`; the text tower stays outside the graph — encode sentences in PyTorch with the tower shipped inside the `.pth` checkpoint, `model.text_encoder.*`):
 
@@ -211,6 +229,8 @@ python tools/export_text_onnx.py \
   --model_path weights/nanodet_text_640g_rbt3_k30_soup.pth \
   --out_path onnx_weights/nanodet_text_640g_rbt3_k30.onnx
 ```
+
+Status: the command is validated but its execution remains blocked by the recurring **2 GiB cgroup memory cap** on this instance (five export attempts on 2026-11-28 — CPU trace, 1-thread, no-simplify, mmap streaming, checkpoint-only tower construction — were all OOM-killed at model construction; the same blocker stopped the 2026-11-11 line). Re-run it once the instance memory limit is lifted.
 
 ## 7. Acknowledge
 

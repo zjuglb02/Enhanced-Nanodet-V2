@@ -71,7 +71,7 @@ def iou_ok(box, gts):
 
 
 def main():
-    global CFG, CKPT
+    global CFG, CKPT, MERGED, TEXTS, IMG_DIR
     ap = argparse.ArgumentParser()
     ap.add_argument("--split", default="train", choices=["train", "val"])
     ap.add_argument("--max-refs", type=int, default=0)
@@ -85,11 +85,20 @@ def main():
                     help="底座检测器配置(默认 run1 rbt3ft)")
     ap.add_argument("--model", default=CKPT,
                     help="底座检测器权重(默认 run1 soup;K30 底座传 k30 soup)")
+    ap.add_argument("--data-dir", default=MERGED,
+                    help="含 ref_<split>.json 与 texts.json 的数据目录")
+    ap.add_argument("--img-dir", default=IMG_DIR, help="COCO 图像目录或统一图池")
+    ap.add_argument("--device", default="cuda", help="cuda / cuda:0 / cpu(仅小规模冒烟)")
+    ap.add_argument("--checkpoint-text-init", action="store_true",
+                    help="不读基础 RBT3,从 --model 严格恢复全部文本塔张量")
     args = ap.parse_args()
     CFG, CKPT = args.config, args.model
+    MERGED = args.data_dir
+    TEXTS = os.path.join(MERGED, "texts.json")
+    IMG_DIR = args.img_dir
     TOPK = args.topk
     rng = tuple(int(x) for x in args.range.split(":")) if args.range else None
-    device = "cuda"
+    device = args.device
     os.makedirs(args.out_dir, exist_ok=True)
 
     load_config(cfg, CFG)
@@ -98,6 +107,10 @@ def main():
     model_cfg.arch.pop("class_names", None)
     if not is_ft:  # 他机原版无条件 pop;我们 FT 版塔是子模块,必须保留
         model_cfg.arch.pop("text_encoder", None)
+    elif args.checkpoint_text_init:
+        enc_cfg = model_cfg.arch.setdefault("text_encoder", {})
+        enc_cfg["ckpt_path"] = None
+        enc_cfg["allow_checkpoint_init"] = True
     model_cfg.arch.pop("templates", None)
     model = build_model(model_cfg)
     load_checkpoint_weights(model, CKPT, "raw")
